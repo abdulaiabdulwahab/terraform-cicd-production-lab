@@ -1,150 +1,130 @@
-# Project 3 — Corrected Production Terraform CI/CD on Azure
+# Project 3 — Secure Terraform CI/CD Pipeline on Azure
 
-A fully isolated learning lab: GitHub Actions + Terraform + Azure remote state + workload identity federation (OIDC), with protected production manual approval. **This is the corrected December 2026 revision.**
+**GitHub Actions · Terraform · Microsoft Azure · Microsoft Entra ID · OIDC**
 
-## Corrections (do these before the first push)
+Build a standalone, production-style infrastructure deployment workflow. Every code change is validated, proposed infrastructure changes are reviewed, and updates to production require an explicit approval before Terraform can apply a saved plan.
 
-1. **Cross-platform provider lock:** in **Windows Git Bash**, run `bash scripts/lock-providers.sh`, which generates `infra/.terraform.lock.hcl` with official hashes for `windows_amd64` and `linux_amd64`. **Commit that lock file.** Never delete or ignore it.
-2. **Immutable OIDC subjects:** use `bash scripts/configure-oidc.sh` after setting `PLAN_APP_ID` and `APPLY_APP_ID`. It retrieves the immutable owner and repository IDs **from the newly created repository** using `gh api`. It does **not** reuse values from an old deleted repository.
+> **🎬 YouTube video walkthrough**  
+> **Video link:** `https://youtu.be/Osp0cnJ4Y2A`  
+> Replace the placeholder with your published walkthrough URL.
 
-## Repository layout
+## Architecture
 
 ```text
-.github/workflows/terraform.yml   CI + plan + approved production apply
-infra/versions.tf                  Terraform and AzureRM versions, remote backend
-infra/variables.tf                 Independent environment inputs
-infra/main.tf                      VNet, subnet, NSG, deny rule, association
-infra/outputs.tf                   Azure resource IDs
-scripts/lock-providers.sh          Generate cross-platform checksums
-scripts/configure-oidc.sh          Idempotent Entra OIDC credentials configuration
-docs/TEST_EVIDENCE.md               Portfolio evidence checklist
+GitHub repository (feature branches and pull requests)
+                    |
+             GitHub Actions
+                    |
+          Terraform fmt / validate
+                    |
+             Terraform plan
+                    |
+     Protected main branch and PR checks
+                    |
+       Production environment approval
+                    |
+           Apply the saved plan
+                    |
+         Microsoft Azure resources
+
+      Azure Blob Storage (remote Terraform state)
 ```
 
-## Azure prerequisites
+### What this lab deploys
 
-Azure CLI with `az login`, GitHub CLI with `gh auth login`; permission for `Microsoft.Network` provider registration, two RGs, one storage account, app registrations, and Azure RBAC role assignments. No previous lab resources are required.
+- One production Azure resource group and one separate resource group for the state backend.
+- An Azure Storage account and private `tfstate` container for Terraform state.
+- An Azure virtual network, application subnet, network security group, inbound-deny rule, and NSG association.
+- Two Microsoft Entra applications: a **planning identity** with read-only access to production resources and a separate **deployment identity** with permissions to make approved changes.
+- A GitHub Actions workflow with validation, planning, a saved-plan artifact, and manual approval before production apply.
 
-First create a NEW public GitHub repository at https://github.com/new named `terraform-cicd-production-lab` **without initial files**, then run `gh auth login` and sign into Azure. The new repository must exist before any OIDC credentials are created.
+The planning identity also needs Blob data access to use Terraform's state backend and locking; its production-resource Reader role does **not** imply the backend is read-only. Protect state access carefully in real deployments.
 
-Run in Git Bash:
+## Repository contents
 
-```bash
-export MSYS_NO_PATHCONV=1
-export GH_OWNER=abdulaiabdulwahab GH_REPO=terraform-cicd-production-lab
-export LOCATION=canadacentral
-export RG_STATE=rg-tfcicd3-state RG_PROD=rg-tfcicd3-prod
-export AZURE_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
-export AZURE_TENANT_ID=$(az account show --query tenantId -o tsv)
-export STATE_SA="sttfcicd3${RANDOM}${RANDOM}"
-```
-
-Create backend and destination RGs:
-
-```bash
-az group create -n "$RG_STATE" -l "$LOCATION" --output none
-az group create -n "$RG_PROD" -l "$LOCATION" --output none
-az provider register -n Microsoft.Network --wait
-az storage account create -n "$STATE_SA" -g "$RG_STATE" -l "$LOCATION" --sku Standard_LRS --kind StorageV2 --min-tls-version TLS1_2 --allow-blob-public-access false --allow-shared-key-access false --output none
-export STATE_SA_ID=$(az storage account show -g "$RG_STATE" -n "$STATE_SA" --query id -o tsv)
-export MY_OBJECT_ID=$(az ad signed-in-user show --query id -o tsv)
-az role assignment create --assignee-object-id "$MY_OBJECT_ID" --assignee-principal-type User --role 'Storage Blob Data Contributor' --scope "$STATE_SA_ID" --output none
-az storage container create -n tfstate --account-name "$STATE_SA" --auth-mode login
-az storage account blob-service-properties update --account-name "$STATE_SA" --resource-group "$RG_STATE" --enable-versioning true --output none
-```
-
-Create identities and assign roles. **If they already exist, retrieve their application IDs instead of creating duplicates.**
-
-```bash
-export PLAN_APP_ID=$(az ad app create --display-name app-tfcicd3-plan --query appId -o tsv)
-export APPLY_APP_ID=$(az ad app create --display-name app-tfcicd3-apply --query appId -o tsv)
-az ad sp create --id "$PLAN_APP_ID" --output none
-az ad sp create --id "$APPLY_APP_ID" --output none
-export PLAN_OBJECT_ID=$(az ad sp show --id "$PLAN_APP_ID" --query id -o tsv)
-export APPLY_OBJECT_ID=$(az ad sp show --id "$APPLY_APP_ID" --query id -o tsv)
-export PROD_RG_ID=$(az group show -n "$RG_PROD" --query id -o tsv)
-az role assignment create --assignee-object-id "$PLAN_OBJECT_ID" --assignee-principal-type ServicePrincipal --role Reader --scope "$PROD_RG_ID" --output none
-az role assignment create --assignee-object-id "$APPLY_OBJECT_ID" --assignee-principal-type ServicePrincipal --role Contributor --scope "$PROD_RG_ID" --output none
-for oid in "$PLAN_OBJECT_ID" "$APPLY_OBJECT_ID"; do
-  az role assignment create --assignee-object-id "$oid" --assignee-principal-type ServicePrincipal --role 'Storage Blob Data Contributor' --scope "$STATE_SA_ID" --output none
-done
-bash scripts/configure-oidc.sh  # queries freshly created repo owner and repo IDs
-```
-
-The OIDC script automatically queries `gh api repos/$GH_OWNER/$GH_REPO` for the *new* immutable IDs; do not paste the numeric IDs from a deleted repository.
-
-In GitHub repository Settings > Secrets and variables > Actions > **Variables**, create:
-
-| Variable | Value |
+| File or folder | Purpose |
 | --- | --- |
-| AZURE_SUBSCRIPTION_ID | `$AZURE_SUBSCRIPTION_ID` |
-| AZURE_TENANT_ID | `$AZURE_TENANT_ID` |
-| AZURE_PLAN_CLIENT_ID | `$PLAN_APP_ID` |
-| AZURE_APPLY_CLIENT_ID | `$APPLY_APP_ID` |
-| TF_STATE_RG | `rg-tfcicd3-state` |
-| TF_STATE_SA | `$STATE_SA` |
-| TF_DEPLOY_RG | `rg-tfcicd3-prod` |
+| `.github/workflows/terraform.yml` | CI/CD validation, planning, approval, and deployment jobs |
+| `infra/versions.tf` | Terraform requirements and AzureRM backend/provider configuration |
+| `infra/variables.tf` | Subscription, region, resource group, and change-tracking inputs |
+| `infra/main.tf` | Virtual network, subnet, NSG, security rule, and association |
+| `infra/outputs.tf` | IDs of provisioned infrastructure resources |
+| `scripts/lock-providers.sh` | Generates official provider checksums for Windows and Linux |
+| `scripts/configure-oidc.sh` | Creates/updates GitHub OIDC credentials using *current* repository IDs |
+| `PROJECT_COMMANDS.md` | Complete copy-ready, ordered setup, tests, troubleshooting, and cleanup |
+| `docs/TEST_EVIDENCE.md` | Checklist for capturing walkthrough and portfolio evidence |
 
-In Settings > Environments, create **production** with required reviewers and deployment branches limited to main. For a GitHub Free/Pro/Team plan, use a **public** repository to access required reviewers. The setup will not enforce a gate unless required reviewers are configured! Use selected deployment branch `main` before enabling branch protection.
+## Prerequisites
 
-## Lock file step: mandatory before first push
+- Azure subscription with permissions to create resource groups, storage accounts, role assignments, and Entra application/service principal registrations.
+- Windows Git Bash, Azure CLI (`az`), Terraform CLI (1.10+), Git, and GitHub CLI (`gh`).
+- An **empty public GitHub repository** named `terraform-cicd-production-lab` (or another name configured consistently). Public repositories make required environment-reviewer protections available on supported GitHub plans.
+- A GitHub reviewer who can approve production deployments. Using a separate reviewer demonstrates real separation of duties.
 
-```bash
-bash scripts/lock-providers.sh
-git add infra/.terraform.lock.hcl
-git status
-```
+**This project does not rely on resources created by other labs.** Do not commit credentials, Terraform state, or saved Terraform plans.
 
-## Push and test
+## Quick start
 
-```bash
-git init -b main
-git add .
-git commit -m 'Initial production Terraform CI/CD, immutable OIDC, cross-platform lock'
-git remote add origin https://github.com/abdulaiabdulwahab/terraform-cicd-production-lab.git
-git push -u origin main
-```
+Follow **[PROJECT_COMMANDS.md](PROJECT_COMMANDS.md)** in order. The complete setup is deliberately split into independent steps, not one script, because it includes manual approvals, reviews, and checks.
 
-**Existing repo?** Do not `git init` or add the remote again. Instead create a branch, commit changes, push it, and open a PR to main. Confirm the workflow checks pass before merging.
+1. **Create the empty GitHub repository** in your own GitHub account or organization.
+2. **Authenticate** with `az login` and `gh auth login` using the accounts for this lab.
+3. **Set project variables**, replacing the account placeholder with your own login:
 
-1. Actions → Terraform Production CI-CD → observe `Terraform Validate`, `Terraform Plan`, then `Terraform Apply Production` awaiting required reviewer.
-2. Approve and deploy; verify Azure VNet/NSG and the state blob.
-3. PR test: edit `infra/variables.tf` change_ticket default from LAB-0001 to LAB-0002; create a PR, review plan, merge, approve main deployment.
-4. Negative test: put invalid Terraform in a feature branch; PR checks must fail and prevent merge.
-5. Reject a main deployment to prove approval gates stop apply.
+   ```bash
+   export GH_OWNER="YOUR_GITHUB_USERNAME_OR_ORG"
+   export GH_REPO="terraform-cicd-production-lab"
+   export REPO="$GH_OWNER/$GH_REPO"
+   export LOCATION="canadacentral"
+   ```
 
-## Local-only cleanup
+4. **Create Azure resource groups and state storage**, then assign state access permissions.
+5. **Create the two Entra applications** and assign the appropriate production-resource roles.
+6. **Configure OIDC** (after the GitHub repository exists):
 
-Disable the GitHub workflow first. From a Git Bash session with an appropriate Azure admin identity:
+   ```bash
+   bash scripts/configure-oidc.sh
+   ```
 
-```bash
-cd infra
-export TF_VAR_subscription_id="$AZURE_SUBSCRIPTION_ID"
-export TF_VAR_resource_group_name="$RG_PROD"
-export TF_VAR_location="$LOCATION"
-export ARM_USE_CLI=true
-terraform init -reconfigure \
-  -backend-config="resource_group_name=$RG_STATE" \
-  -backend-config="storage_account_name=$STATE_SA" \
-  -backend-config="container_name=tfstate" \
-  -backend-config="key=production.tfstate"
-terraform destroy
-az group delete -n "$RG_PROD" --yes
-az group delete -n "$RG_STATE" --yes
-az ad app delete --id "$PLAN_APP_ID"
-az ad app delete --id "$APPLY_APP_ID"
-```
+   This fetches immutable GitHub owner and repository IDs from the **current** repository; do not reuse IDs from a previously deleted repository.
+7. **Set the seven GitHub Actions repository variables** and configure the `production` environment with required reviewers (see the commands guide).
+8. **Create and commit cross-platform provider checksums before your first push:**
 
-## Security caveats
+   ```bash
+   bash scripts/lock-providers.sh
+   git add infra/.terraform.lock.hcl
+   ```
 
-- Planning is read-only on production resources, but the plan identity still needs data-plane write permission on the Terraform state for locks. The state backend must be trusted and independently protected.
-- A public repository must not contain credentials or secret-bearing Terraform state or plans. Plan artifacts have short retention but are still sensitive in real projects.
-- Only same-repository PRs can run cloud-backed plans in this lab; forks fail the plan job.
-- Environment gating is enforced by GitHub settings, not only by `environment: production` in YAML.
-- For production systems, consider stronger separation of duties, secured runners, audit-log export, artifact signing, policy-as-code, and protected environments.
+9. **Push to `main`** for the first lab deployment, inspect the plan in Actions, and **approve** the `production` deployment. Enable branch protection after checks have executed.
+10. **Demonstrate a change through a pull request**, a rejected invalid change, and a rejected deployment; capture evidence and run the cleanup steps when finished.
 
-## References
+## Expected workflow behavior
 
-- HashiCorp dependency lock: https://developer.hashicorp.com/terraform/cli/commands/providers/lock
-- GitHub immutable claims: https://docs.github.com/en/actions/reference/security/oidc
-- Microsoft immutable credential migration: https://learn.microsoft.com/en-us/entra/workload-id/workload-identities-github-immutable-subjects
-- Terraform AzureRM backend: https://developer.hashicorp.com/terraform/language/backend/azurerm
+| Event | Terraform Validate | Terraform Plan | Terraform Apply |
+| --- | --- | --- | --- |
+| Feature branch push | Runs | Skipped | Skipped |
+| Same-repository pull request to `main` | Runs | Runs | Never |
+| Push to `main` | Runs | Runs | After environment approval |
+| Pull request from a fork | Runs | Blocked from cloud-backed plan | Never |
+
+**Approval is not automatic:** your GitHub repository must have an environment named `production` with **Required reviewers** configured. The workflow's `environment: production` declaration by itself does not require human approval.
+
+## Fixes incorporated from earlier runs
+
+- **AzureRM provider checksum mismatch:** `scripts/lock-providers.sh` creates and verifies `infra/.terraform.lock.hcl` for `windows_amd64` and `linux_amd64`; the Actions workflow installs with `-lockfile=readonly`.
+- **`AADSTS700213` (OIDC subject mismatch):** `scripts/configure-oidc.sh` retrieves the *actual current* GitHub owner and repository IDs and sets matching federated credential subjects.
+- **`AADSTS90002` (invalid tenant):** obtain the tenant ID from the correct Azure subscription and set the matching GitHub `AZURE_TENANT_ID` variable.
+- **Missing `client-id` / `tenant-id`:** create and verify the GitHub Actions repository variables before the first push. The workflow expects `vars.*`, not only GitHub Secrets.
+
+For runnable checks and troubleshooting commands, see **[PROJECT_COMMANDS.md](PROJECT_COMMANDS.md)**.
+
+## Security and cost notes
+
+Use these resources only in an Azure subscription you control or have permission to modify. Terraform plan artifacts may contain sensitive data; this public-repository exercise must use **non-secret lab resources only**. Approval, branch controls, and storage permissions should be strengthened for enterprise production environments. Even this small lab can incur Azure charges; see the cleanup instructions at the end of the commands guide.
+
+## Documentation
+
+- [HashiCorp — provider dependency lock](https://developer.hashicorp.com/terraform/cli/commands/providers/lock)
+- [HashiCorp — AzureRM backend](https://developer.hashicorp.com/terraform/language/backend/azurerm)
+- [GitHub Actions — OpenID Connect](https://docs.github.com/en/actions/concepts/security/openid-connect)
+- [GitHub CLI — repository variables](https://cli.github.com/manual/gh_variable_set)
