@@ -47,3 +47,4 @@ resource "azurerm_subnet_network_security_group_association" "app" {
   subnet_id                 = azurerm_subnet.app.id
   network_security_group_id = azurerm_network_security_group.production.id
 }
+this_is_not_valid_terraform
