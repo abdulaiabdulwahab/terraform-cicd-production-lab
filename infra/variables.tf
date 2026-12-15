@@ -17,5 +17,5 @@ variable "location" {
 variable "change_ticket" {
   description = "Change record visible on resources for auditing"
   type        = string
-  default     = "LAB-0001"
+  default     = "LAB-0002"
 }
