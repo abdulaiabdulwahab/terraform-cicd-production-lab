@@ -52,7 +52,7 @@ The planning identity also needs Blob data access to use Terraform's state backe
 | `scripts/lock-providers.sh` | Generates official provider checksums for Windows and Linux |
 | `scripts/configure-oidc.sh` | Creates/updates GitHub OIDC credentials using *current* repository IDs |
 | `PROJECT_COMMANDS.md` | Complete copy-ready, ordered setup, tests, troubleshooting, and cleanup |
-| `docs/TEST_EVIDENCE.md` | Checklist for capturing walkthrough and portfolio evidence |
+
 
 ## Prerequisites
 
