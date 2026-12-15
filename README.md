@@ -3,9 +3,8 @@
 **GitHub Actions · Terraform · Microsoft Azure · Microsoft Entra ID · OIDC**
 
 Build a standalone, production-style infrastructure deployment workflow. Every code change is validated, proposed infrastructure changes are reviewed, and updates to production require an explicit approval before Terraform can apply a saved plan.
-
-> **🎬 YouTube video walkthrough**  
-> **Video link:** `https://youtu.be/Osp0cnJ4Y2A`  
+YouTube video walkthrough
+https://youtu.be/Osp0cnJ4Y2A`  
 
 
 ## Architecture
