@@ -6,7 +6,7 @@ Build a standalone, production-style infrastructure deployment workflow. Every c
 
 > **🎬 YouTube video walkthrough**  
 > **Video link:** `https://youtu.be/Osp0cnJ4Y2A`  
-> Replace the placeholder with your published walkthrough URL.
+
 
 ## Architecture
 
