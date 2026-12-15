@@ -1,0 +1,180 @@
+name: Terraform Production CI-CD
+
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+    branches:
+      - main
+
+# Grant OIDC only to the jobs that need Azure.
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+  TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  TF_VAR_resource_group_name: ${{ vars.TF_DEPLOY_RG }}
+  TF_VAR_location: canadacentral
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_USE_AZUREAD: 'true'
+  TF_STATE_RG: ${{ vars.TF_STATE_RG }}
+  TF_STATE_SA: ${{ vars.TF_STATE_SA }}
+
+jobs:
+  validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.16.6'
+          terraform_wrapper: false
+      - name: Ensure committed dependency lock exists
+        run: |
+          if [[ ! -s .terraform.lock.hcl ]]; then
+            echo 'Missing infra/.terraform.lock.hcl! Run scripts/lock-providers.sh and commit the generated file.' >&2
+            exit 1
+          fi
+      - name: Check formatting
+        run: terraform fmt -check -recursive
+      - name: Initialize with checked-in provider checksums
+        run: terraform init -backend=false -lockfile=readonly -input=false
+      - name: Validate configuration
+        run: terraform validate -no-color
+
+  plan:
+    name: Terraform Plan
+    needs: validate
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: 'true'
+      ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra
+    steps:
+      - name: Block cloud plan on pull requests from forks
+        if: github.event_name == 'pull_request'
+        env:
+          SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [[ "$SOURCE_REPO" != "$GITHUB_REPOSITORY" ]]; then
+            echo 'Cloud-backed plans require an internal/same-repository pull request.' >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.16.6'
+          terraform_wrapper: false
+      - name: Azure OIDC login with planning identity
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_PLAN_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Initialize remote state using OIDC
+        run: |
+          terraform init -lockfile=readonly -input=false \
+            -backend-config="resource_group_name=$TF_STATE_RG" \
+            -backend-config="storage_account_name=$TF_STATE_SA" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=production.tfstate"
+      - name: Create plan and record its source commit
+        run: |
+          terraform plan -no-color -input=false -lock-timeout=5m -out=tfplan
+          terraform show -no-color tfplan
+          sha256sum tfplan > tfplan.sha256
+          printf '%s\n' "$GITHUB_SHA" > plan.commit
+      - name: Upload saved production plan
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-prod-plan
+          path: |
+            infra/tfplan
+            infra/tfplan.sha256
+            infra/plan.commit
+          retention-days: 2
+          if-no-files-found: error
+
+  apply:
+    name: Terraform Apply Production
+    needs: [validate, plan]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # This environment must have REQUIRED REVIEWERS and restrict deployment to main.
+    environment: production
+    concurrency:
+      group: terraform-cicd3-production-apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARM_USE_OIDC: 'true'
+      ARM_CLIENT_ID: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.16.6'
+          terraform_wrapper: false
+      - name: Reject an outdated production commit
+        run: |
+          MAIN_SHA="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          test "$MAIN_SHA" = "$GITHUB_SHA" || {
+            echo 'Main changed since this workflow was triggered. Run a new plan.' >&2
+            exit 1
+          }
+      - name: Azure OIDC login with deployment identity
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_APPLY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Initialize remote state using OIDC
+        run: |
+          terraform init -lockfile=readonly -input=false \
+            -backend-config="resource_group_name=$TF_STATE_RG" \
+            -backend-config="storage_account_name=$TF_STATE_SA" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=production.tfstate"
+      - name: Download saved plan from this workflow run
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-prod-plan
+          path: infra
+      - name: Verify commit and plan checksum
+        run: |
+          test "$(cat plan.commit)" = "$GITHUB_SHA"
+          sha256sum -c tfplan.sha256
+      - name: Apply exact approved Terraform plan
+        run: terraform apply -no-color -input=false -lock-timeout=5m tfplan
+      - name: Write deployment audit summary
+        if: success()
+        run: |
+          {
+            echo '## Terraform production deployment succeeded'
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Run: \`$GITHUB_RUN_ID\`"
+            echo '- Apply used the verified saved plan artifact'
+          } >> "$GITHUB_STEP_SUMMARY"

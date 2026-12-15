@@ -1,0 +1,19 @@
+# Terraform local provider cache and transient state
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+*.tfplan.sha256
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
+.terraform.tfstate.lock.info
+
+# Intentionally DO NOT ignore **/.terraform.lock.hcl
+# This file MUST be generated for Windows and Linux and committed to Git.
+
+# Editor files
+.vscode/
+.idea/
